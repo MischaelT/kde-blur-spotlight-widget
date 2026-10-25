@@ -80,10 +80,19 @@ void TargetMemory::addView(const cv::Mat &crop)
     m_views.push_back(crop.clone());
 }
 
-double TargetMemory::best(const cv::Mat &frame, cv::Rect &found, bool autoSize) const
+double TargetMemory::best(const cv::Mat &frame, cv::Rect &found, bool autoSize, const cv::Rect &area) const
 {
     if (m_views.empty() || frame.empty()) {
         return -1.0;
+    }
+    if (!area.empty()) {
+        const cv::Rect inside = area & cv::Rect(0, 0, frame.cols, frame.rows);
+        if (inside.empty()) {
+            return -1.0;
+        }
+        const double score = best(frame(inside), found, autoSize);
+        found += inside.tl();
+        return score;
     }
     static const double kScales[] = {1.0, 0.8, 0.9, 1.1, 1.2};
     const cv::Rect whole(0, 0, frame.cols, frame.rows);
@@ -144,6 +153,21 @@ double TargetMemory::scoreAt(const cv::Mat &frame, const cv::Rect &box) const
         best = std::max(best, correlate(patch, cv::Mat(), view, cv::Rect(0, 0, patch.cols, patch.rows), ignored));
     }
     return best;
+}
+
+cv::Rect nearArea(const cv::Rect &box, const cv::Size &frameSize)
+{
+    const int dx = static_cast<int>(box.width * kNearReach);
+    const int dy = static_cast<int>(box.height * kNearReach);
+    return cv::Rect(box.x - dx, box.y - dy, box.width + 2 * dx, box.height + 2 * dy) & cv::Rect(cv::Point(), frameSize);
+}
+
+Match preferNear(const Match &near, const Match &anywhere)
+{
+    if (anywhere.score >= kFarScore && anywhere.score > near.score + kRelocateMargin) {
+        return anywhere;
+    }
+    return near;
 }
 
 Outcome afterLoss(double score)

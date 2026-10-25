@@ -12,6 +12,8 @@ constexpr double kRelocateScore = 0.75;  // strict: only jump to the chosen obje
 constexpr double kReturnScore = 0.6;     // going back to the chosen object from a substitute
 constexpr double kRelocateMargin = 0.1;  // must beat the current box by this much
 constexpr double kBigChangeDiff = 20.0;  // mean gray difference (0-255) between frames
+constexpr double kFarScore = 0.9;        // away from where the spotlight is or was put: only a near-perfect match
+constexpr double kNearReach = 1.0;       // "near" a box: within this many box sizes of it
 
 // True when the whole picture differs strongly from the previous frame.
 // Stores the current frame as the new reference.
@@ -30,15 +32,26 @@ public:
     size_t viewCount() const { return m_views.size(); }
     const cv::Mat &chosen() const { return m_views.front(); }
 
-    // Best correlation of any view anywhere in `frame`; `found` is its box. With `autoSize`
-    // each view is also tried at 80%-120% of its size. Searches half-size first, then refines.
-    double best(const cv::Mat &frame, cv::Rect &found, bool autoSize) const;
+    // Best correlation of any view in `frame` (only inside `area` when it is not empty); `found` is
+    // its box. With `autoSize` each view is also tried at 80%-120% of its size. Searches half-size
+    // first, then refines.
+    double best(const cv::Mat &frame, cv::Rect &found, bool autoSize, const cv::Rect &area = cv::Rect()) const;
     // Best correlation of any view with the frame content under `box`.
     double scoreAt(const cv::Mat &frame, const cv::Rect &box) const;
 
 private:
     std::vector<cv::Mat> m_views;
 };
+
+struct Match {
+    double score = -1.0;
+    cv::Rect box;
+};
+// `box` grown by kNearReach box sizes on every side, cut to a frame of `frameSize`.
+cv::Rect nearArea(const cv::Rect &box, const cv::Size &frameSize);
+// A spotlight does not jump across the screen on a false alarm: the best match near it wins,
+// unless the best match anywhere is near-perfect and clearly better.
+Match preferNear(const Match &near, const Match &anywhere);
 
 enum class Outcome {
     None,       // nothing similar, keep looking

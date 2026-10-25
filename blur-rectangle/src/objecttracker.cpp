@@ -63,8 +63,11 @@ void ObjectTracker::run(QRect initialBox, QString screenName)
     bool failed = false;
     cv::Mat previous;
     matcher::TargetMemory memory; // the chosen object, never replaced by a look-alike
+    cv::Rect placed;              // where the user put the spotlight
+    cv::Rect lastBox;             // where the spotlight was last
 
-    auto emitBox = [this, &scale](const cv::Rect &box) {
+    auto emitBox = [this, &scale, &lastBox](const cv::Rect &box) {
+        lastBox = box;
         const QRectF screenBox(box.x / scale, box.y / scale, box.width / scale, box.height / scale);
         QMetaObject::invokeMethod(this, [this, screenBox] { emit targetUpdated(screenBox); }, Qt::QueuedConnection);
     };
@@ -81,6 +84,15 @@ void ObjectTracker::run(QRect initialBox, QString screenName)
         const cv::Mat &frame = shot->image;
         scale = shot->scale;
         const bool bigChange = matcher::frameChanged(frame, previous);
+
+        // The chosen object, preferably near where the spotlight was put or is now.
+        auto locate = [&](const cv::Rect &current) {
+            matcher::Match nearPlaced, nearCurrent, anywhere;
+            nearPlaced.score = memory.best(frame, nearPlaced.box, m_autoSize, matcher::nearArea(placed, frame.size()));
+            nearCurrent.score = memory.best(frame, nearCurrent.box, m_autoSize, matcher::nearArea(current, frame.size()));
+            anywhere.score = memory.best(frame, anywhere.box, m_autoSize);
+            return matcher::preferNear(nearPlaced.score >= nearCurrent.score ? nearPlaced : nearCurrent, anywhere);
+        };
 
         auto acquire = [&](const cv::Rect &box) {
             tracker = cv::TrackerCSRT::create();
@@ -101,24 +113,27 @@ void ObjectTracker::run(QRect initialBox, QString screenName)
             tracker = cv::TrackerCSRT::create();
             tracker->init(frame, box);
             memory.setChosen(frame(box));
+            placed = box;
+            lastBox = box;
         } else if (searching) {
             // Target lost: prefer the chosen object itself, else the closest look-alike, which is
-            // followed until the chosen object shows up again. Searches get rarer the longer it takes.
+            // followed until the chosen object shows up again. Only a near-perfect match may be far
+            // away. Searches get rarer the longer it takes.
             ++lostFrames;
             const int every = lostFrames <= kFastSearchFrames ? kFastSearchEvery : kSlowSearchEvery;
             if (lostFrames % every != 0) {
                 continue;
             }
-            cv::Rect found;
-            switch (matcher::afterLoss(memory.best(frame, found, m_autoSize))) {
+            const matcher::Match found = locate(lastBox);
+            switch (matcher::afterLoss(found.score)) {
             case matcher::Outcome::Chosen:
                 onSubstitute = false;
-                acquire(found);
+                acquire(found.box);
                 break;
             case matcher::Outcome::Substitute:
                 onSubstitute = true;
                 sinceRefresh = 0;
-                acquire(found);
+                acquire(found.box);
                 break;
             case matcher::Outcome::None:
                 break; // keep looking, the chosen object may come back
@@ -133,12 +148,12 @@ void ObjectTracker::run(QRect initialBox, QString screenName)
                     // The picture changed a lot, or we follow a substitute: check where the chosen
                     // object is and switch (back) to it when it is clearly there.
                     sinceRefresh = 0;
-                    cv::Rect found;
-                    const double best = memory.best(frame, found, m_autoSize);
-                    const bool far = std::hypot(found.x - box.x, found.y - box.y) > box.width / 2.0;
-                    if (best >= 0.0 && matcher::switchTarget(onSubstitute, best, far, memory.scoreAt(frame, box))) {
+                    const matcher::Match found = locate(box);
+                    const bool far = std::hypot(found.box.x - box.x, found.box.y - box.y) > box.width / 2.0;
+                    if (found.score >= 0.0
+                        && matcher::switchTarget(onSubstitute, found.score, far, memory.scoreAt(frame, box))) {
                         onSubstitute = false;
-                        acquire(found);
+                        acquire(found.box);
                     }
                 }
                 if (!onSubstitute && ++sinceView >= kViewFrames) {

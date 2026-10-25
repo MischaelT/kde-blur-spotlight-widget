@@ -100,28 +100,6 @@ BlurWindow::BlurWindow(QWidget *parent)
 
     loadSettings();
     createTrayIcon();
-    m_idleTimer = new QTimer(this);
-    m_idleTimer->setSingleShot(true);
-    m_idleTimer->setInterval(kAutoTrackIdleMs);
-    connect(m_idleTimer, &QTimer::timeout, this, [this] {
-        // Spotlight stuck to the mouse and the mouse stood still for the whole countdown: follow the
-        // object that was under it when the pointer settled, not what is under it now.
-        m_dotsTimer->stop();
-        if ((m_followingMouse || m_dragAutoTrack) && m_autoTrack) {
-            if (Tracker *pending = std::exchange(m_pendingTracker, nullptr)) {
-                m_tracker = pending;
-                registerTracking(pending);
-            } else {
-                startTracking();
-            }
-            updateInputShape();
-        }
-        update();
-    });
-    m_settleTimer = new QTimer(this);
-    m_settleTimer->setSingleShot(true);
-    m_settleTimer->setInterval(kAutoTrackSettleMs);
-    connect(m_settleTimer, &QTimer::timeout, this, &BlurWindow::beginPendingTracking);
     // The input mask only reaches the compositor a frame or two late, so a fast pointer can outrun
     // a following spotlight. While the pointer moves, the input area is wider; it narrows again when still.
     m_followMoveTimer = new QTimer(this);
@@ -131,9 +109,6 @@ BlurWindow::BlurWindow(QWidget *parent)
         m_followMoving = false;
         updateInputShape();
     });
-    m_dotsTimer = new QTimer(this);
-    m_dotsTimer->setInterval(200);
-    connect(m_dotsTimer, &QTimer::timeout, this, qOverload<>(&QWidget::update));
     m_trackTimer = new QTimer(this);
     m_trackTimer->setInterval(kTrackFrameMs);
     m_trackTimer->setTimerType(Qt::PreciseTimer);
@@ -194,14 +169,8 @@ void BlurWindow::keyPressEvent(QKeyEvent *event)
             stopAllTracking();
             return;
         }
-        if (m_dragAutoTrack) {
-            cancelAutoTrack();
-            return;
-        }
         if (m_followingMouse) {
-            m_followingMouse = false;
-            cancelAutoTrack();
-            updateInputShape();
+            dropFollowingSpotlight();
             saveSettings();
             update();
             return;
@@ -245,11 +214,6 @@ void BlurWindow::keyPressEvent(QKeyEvent *event)
             return;
         case Qt::Key_A:
             m_autoTrack = !m_autoTrack;
-            if (!m_autoTrack) {
-                cancelAutoTrack();
-            } else if (m_followingMouse) {
-                armAutoTrack();
-            }
             saveSettings();
             return;
         case Qt::Key_W:
@@ -335,9 +299,7 @@ void BlurWindow::mouseDoubleClickEvent(QMouseEvent *event)
 {
     if (isSpotlightMode()) {
         if (m_followingMouse && event->button() == Qt::LeftButton) {
-            m_followingMouse = false;
-            cancelAutoTrack();
-            updateInputShape();
+            dropFollowingSpotlight();
             saveSettings();
             update();
             event->accept();
@@ -347,9 +309,6 @@ void BlurWindow::mouseDoubleClickEvent(QMouseEvent *event)
             stopTracking();
             m_followingMouse = true;
             m_spotlightDragOffset = event->position().toPoint() - m_spotlightCenter;
-            if (m_autoTrack) {
-                armAutoTrack();
-            }
             updateInputShape();
             event->accept();
             return;
@@ -382,9 +341,6 @@ void BlurWindow::mouseMoveEvent(QMouseEvent *event)
             return;
         }
         if (m_followingMouse) {
-            if (m_autoTrack) {
-                armAutoTrack();
-            }
             m_followMoving = true;
             m_followMoveTimer->start();
             m_spotlightCenter = event->position().toPoint() - m_spotlightDragOffset;
@@ -436,10 +392,7 @@ void BlurWindow::mouseMoveEvent(QMouseEvent *event)
             return;
         }
         if (m_draggingSpotlight) {
-            if (m_autoTrack) {
-                m_dragAutoTrack = true;
-                armAutoTrack();
-            }
+            m_spotlightDragged = true;
             m_spotlightCenter = event->position().toPoint() - m_spotlightDragOffset;
             clampSpotlightCenter();
             applyBlur();
@@ -447,9 +400,6 @@ void BlurWindow::mouseMoveEvent(QMouseEvent *event)
             update();
             event->accept();
             return;
-        }
-        if (m_dragAutoTrack) {
-            cancelAutoTrack();
         }
         selectSpotlight(event->position().toPoint());
         updateCursor(event->position().toPoint());
@@ -487,9 +437,6 @@ void BlurWindow::mousePressEvent(QMouseEvent *event)
             }
             event->accept();
             return;
-        }
-        if (m_dragAutoTrack) {
-            cancelAutoTrack();
         }
         if (event->button() == Qt::RightButton) {
             selectSpotlight(event->position().toPoint());
@@ -597,10 +544,17 @@ void BlurWindow::mouseReleaseEvent(QMouseEvent *event)
             return;
         }
         if (event->button() == Qt::LeftButton) {
+            // A spotlight dragged with autotrack on follows the object where it was dropped, at once.
+            const bool droppedForAutoTrack = m_draggingSpotlight && m_spotlightDragged && m_autoTrack;
             m_resizingSpotlight = false;
             m_spotlightResizeEdges = NoEdge;
             m_draggingSpotlight = false;
+            m_spotlightDragged = false;
             setInteractiveState(false);
+            if (droppedForAutoTrack) {
+                startTracking();
+                updateInputShape();
+            }
             saveSettings();
             update();
             event->accept();
@@ -672,22 +626,6 @@ void BlurWindow::paintEvent(QPaintEvent *)
             painter.fillPath(aperture, QColor(255, 255, 255, 1));
         } else {
             painter.fillPath(overlay.subtracted(aperture), QColor(255, 255, 255, 1));
-        }
-        if ((m_followingMouse || m_dragAutoTrack) && m_autoTrack && m_idleTimer->isActive()
-            && kAutoTrackIdleMs - m_idleTimer->remainingTime() >= 800) {
-            // Autotrack countdown: one more dot for each second the mouse stands still.
-            const int elapsed = kAutoTrackIdleMs - m_idleTimer->remainingTime();
-            const int dots = qMin((elapsed + 200) / 1000, 3); // the object is memorized well before the first dot
-            QFont font = painter.font();
-            font.setPixelSize(40);
-            font.setBold(true);
-            QPainterPath text;
-            const QRectF area = spotlightBounds({m_spotlightCenter, m_spotlightRadius, m_spotlightRectSize});
-            text.addText(0, 0, font, QString(dots, QLatin1Char('.')));
-            text.translate(area.center() - text.boundingRect().center());
-            painter.setPen(QPen(QColor(0, 0, 0, 200), 4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            painter.drawPath(text);
-            painter.fillPath(text, QColor(255, 255, 255));
         }
         if (m_drawingOutline && m_stroke.size() > 1) {
             // Dotted line: white dots on a dark trail, plus a fainter dotted line back to the start.
@@ -877,7 +815,6 @@ void BlurWindow::setMode(Mode mode)
         return;
     }
     m_followingMouse = false;
-    cancelAutoTrack();
     stopAllTracking();
 
     if (mode == Mode::Spotlight) {
@@ -1144,7 +1081,6 @@ void BlurWindow::startDrawingOutline()
         return;
     }
     m_followingMouse = false;
-    cancelAutoTrack();
     m_drawingOutline = true;
     m_stroke.clear();
     setCursor(Qt::CrossCursor);
@@ -1315,7 +1251,6 @@ void BlurWindow::addSpotlight()
     if (m_otherSpotlights.size() >= kMaxSpotlights - 1) {
         return;
     }
-    cancelAutoTrack();
     m_otherSpotlights.append({m_spotlightCenter, m_spotlightRadius, m_spotlightRectSize, m_spotlightZoom, m_tracker});
     m_tracker = nullptr;
     m_spotlightZoom = 1.0;
@@ -1354,7 +1289,6 @@ void BlurWindow::selectSpotlight(const QPoint &position)
 
 void BlurWindow::deleteSpotlight()
 {
-    cancelAutoTrack();
     stopTracking();
     if (m_otherSpotlights.isEmpty()) {
         close();

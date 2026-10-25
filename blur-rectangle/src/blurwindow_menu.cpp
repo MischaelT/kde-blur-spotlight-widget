@@ -171,11 +171,6 @@ void BlurWindow::showContextMenu(const QPoint &globalPosition)
         addSpotlight();
     } else if (chosen == autoTrackAction) {
         m_autoTrack = autoTrackAction->isChecked();
-        if (!m_autoTrack) {
-            cancelAutoTrack();
-        } else if (m_followingMouse) {
-            armAutoTrack();
-        }
         saveSettings();
     } else if (chosen == autoSizeAction) {
         setAutoSize(autoSizeAction->isChecked());

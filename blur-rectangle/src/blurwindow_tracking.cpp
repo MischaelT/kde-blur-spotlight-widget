@@ -9,39 +9,17 @@
 #include <QWindow>
 
 #include <algorithm>
-#include <utility>
 
 using namespace blurwindow;
 
-// Autotrack: every pointer move restarts the countdown. When the pointer has settled, the object under
-// the spotlight is memorized by starting a tracker on it right away (beginPendingTracking); the
-// spotlight only starts following it when the countdown ends.
-void BlurWindow::armAutoTrack()
+// A spotlight that followed the mouse stays where it is; with autotrack it follows the object there.
+void BlurWindow::dropFollowingSpotlight()
 {
-    stopTracker(std::exchange(m_pendingTracker, nullptr));
-    m_idleTimer->start();
-    m_settleTimer->start();
-    if (!m_dotsTimer->isActive()) {
-        m_dotsTimer->start();
-        update();
+    m_followingMouse = false;
+    if (m_autoTrack) {
+        startTracking();
     }
-}
-
-void BlurWindow::cancelAutoTrack()
-{
-    m_settleTimer->stop();
-    m_idleTimer->stop();
-    m_dotsTimer->stop();
-    m_dragAutoTrack = false;
-    stopTracker(std::exchange(m_pendingTracker, nullptr));
-    update();
-}
-
-void BlurWindow::beginPendingTracking()
-{
-    if ((m_followingMouse || m_dragAutoTrack) && m_autoTrack && !m_tracker && !m_pendingTracker) {
-        m_pendingTracker = launchTracker();
-    }
+    updateInputShape();
 }
 
 // A tracker started on the spotlight's current area. Its updates are ignored until registerTracking().
@@ -66,7 +44,6 @@ Tracker *BlurWindow::launchTracker()
 void BlurWindow::registerTracking(Tracker *tracker)
 {
     m_followingMouse = false;
-    m_dragAutoTrack = false;
     const QRectF bounds = m_apertureShape == ApertureShape::Circle ? spotlightRect() : spotlightRectangleRect();
     m_trackStates.insert(tracker, {QPointF(m_spotlightCenter), QPointF(m_spotlightCenter), QPointF(),
                                    bounds.width(), m_spotlightRadius, m_spotlightRectSize});
@@ -81,7 +58,6 @@ void BlurWindow::startTracking()
     if (m_tracker) {
         return;
     }
-    cancelAutoTrack();
     m_tracker = launchTracker();
     if (m_tracker) {
         registerTracking(m_tracker);
@@ -100,9 +76,6 @@ void BlurWindow::stopTracker(Tracker *tracker)
     }
     if (m_tracker == tracker) {
         m_tracker = nullptr;
-    }
-    if (m_pendingTracker == tracker) {
-        m_pendingTracker = nullptr;
     }
     for (Spotlight &spotlight : m_otherSpotlights) {
         if (spotlight.tracker == tracker) {

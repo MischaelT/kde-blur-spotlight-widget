@@ -72,9 +72,7 @@ private:
     void deleteSpotlight();
     void startTracking();
     void cycleZoom();
-    void armAutoTrack();
-    void cancelAutoTrack();
-    void beginPendingTracking();
+    void dropFollowingSpotlight();
     Tracker *launchTracker();
     void registerTracking(Tracker *tracker);
     void setAutoSize(bool enabled);
@@ -146,7 +144,7 @@ private:
     bool m_draggingSpotlight = false;
     bool m_resizingSpotlight = false;
     bool m_followingMouse = false;
-    bool m_dragAutoTrack = false; // autotrack countdown started by a normal drag, still running after release
+    bool m_spotlightDragged = false; // the spotlight moved since the drag began
     Tracker *m_tracker = nullptr;
     struct TrackState {
         QPointF position;
@@ -158,10 +156,6 @@ private:
     };
     QHash<Tracker *, TrackState> m_trackStates;
     QTimer *m_trackTimer = nullptr;
-    QTimer *m_idleTimer = nullptr;
-    QTimer *m_dotsTimer = nullptr;
-    QTimer *m_settleTimer = nullptr;
-    Tracker *m_pendingTracker = nullptr; // memorized when the pointer settled, followed once the countdown ends
     QTimer *m_followMoveTimer = nullptr;
     bool m_followMoving = false; // pointer moved lately while following: input area is widened
     bool m_autoTrack = false;

@@ -114,6 +114,26 @@ int main()
     check(memory.scoreAt(frameWith(obj, {200, 100}), cv::Rect(200, 100, 64, 64)) > 0.9, "scoreAt is high on the object");
     check(memory.scoreAt(frameWith(obj, {200, 100}), cv::Rect(400, 250, 64, 64)) < 0.5, "scoreAt is low off the object");
 
+    // Searching only near a box.
+    const cv::Mat twoObjects = [&] {
+        cv::Mat frame = frameWith(obj, {40, 40});
+        obj.copyTo(frame(cv::Rect({500, 260}, obj.size())));
+        return frame;
+    }();
+    score = memory.best(twoObjects, found, false, nearArea(cv::Rect(480, 250, 64, 64), twoObjects.size()));
+    check(score > 0.9 && distance(found, {500, 260}) <= 2, "an area search finds the object inside the area");
+    score = memory.best(frameWith(obj, {40, 40}), found, false, nearArea(cv::Rect(480, 250, 64, 64), {640, 360}));
+    check(score < kRelocateScore, "an area search ignores the object outside the area");
+    check(nearArea(cv::Rect(10, 20, 64, 32), {640, 360}) == cv::Rect(0, 0, 138, 84), "the near area is cut to the frame");
+    check(nearArea(cv::Rect(200, 100, 64, 32), {640, 360}) == cv::Rect(136, 68, 192, 96), "the near area reaches one box size around");
+
+    // Preferring a match near the spotlight.
+    const Match nearMatch{0.6, cv::Rect(100, 100, 64, 64)};
+    check(preferNear(nearMatch, {0.85, cv::Rect(500, 250, 64, 64)}).box == nearMatch.box, "a good far match is a false alarm");
+    check(preferNear({-1.0, {}}, {0.8, cv::Rect(500, 250, 64, 64)}).score == -1.0, "nothing near and no near-perfect far match: stay");
+    check(preferNear(nearMatch, {0.95, cv::Rect(500, 250, 64, 64)}).box.x == 500, "a near-perfect far match wins");
+    check(preferNear({0.9, cv::Rect(100, 100, 64, 64)}, {0.95, cv::Rect(500, 250, 64, 64)}).box.x == 100, "a near-perfect far match must clearly beat the near one");
+
     // Decisions.
     check(afterLoss(0.9) == Outcome::Chosen, "a strong match after a loss is the chosen object");
     check(afterLoss(0.6) == Outcome::Substitute, "a loose match after a loss is a substitute");
