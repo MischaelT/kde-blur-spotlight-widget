@@ -17,7 +17,7 @@ if(NOT KDE_INSTALL_QTPLUGINDIR)
 endif()
 set(KDE_INSTALL_PLUGINDIR "${KDE_INSTALL_QTPLUGINDIR}")
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets DBus)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets DBus Qml)
 find_package(KF6 REQUIRED COMPONENTS CoreAddons Config WindowSystem)
 find_package(KWin REQUIRED)
 find_package(epoxy REQUIRED)
@@ -45,6 +45,7 @@ target_link_libraries(stableblur PRIVATE
     kwin
     Qt6::Widgets
     Qt6::DBus
+    Qt6::Qml
     KF6::CoreAddons
     KF6::ConfigGui
     KF6::WindowSystem
