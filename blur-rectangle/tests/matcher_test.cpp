@@ -134,6 +134,19 @@ int main()
     check(preferNear(nearMatch, {0.95, cv::Rect(500, 250, 64, 64)}).box.x == 500, "a near-perfect far match wins");
     check(preferNear({0.9, cv::Rect(100, 100, 64, 64)}, {0.95, cv::Rect(500, 250, 64, 64)}).box.x == 100, "a near-perfect far match must clearly beat the near one");
 
+    // What another spotlight tracks is painted out before searching.
+    {
+        cv::Mat twins = frameWith(obj, {100, 100});
+        obj.copyTo(twins(cv::Rect(cv::Point(400, 200), obj.size())));
+        TargetMemory twinMemory;
+        twinMemory.setChosen(obj);
+        cv::Rect hit;
+        const double score = twinMemory.best(without(twins, {cv::Rect(cv::Point(100, 100), obj.size())}), hit, false);
+        check(score > kRelocateScore && std::abs(hit.x - 400) <= 2 && std::abs(hit.y - 200) <= 2, "a taken object is not found, its twin is");
+        check(twinMemory.best(without(frameWith(obj, {100, 100}), {cv::Rect(cv::Point(100, 100), obj.size())}), hit, false) < kLostScore,
+              "a painted-out object matches nothing");
+    }
+
     // Decisions.
     check(afterLoss(0.9) == Outcome::Chosen, "a strong match after a loss is the chosen object");
     check(afterLoss(0.6) == Outcome::Substitute, "a loose match after a loss is a substitute");

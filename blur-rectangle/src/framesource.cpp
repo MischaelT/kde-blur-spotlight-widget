@@ -124,10 +124,21 @@ void FrameSource::run()
         QDBusConnection bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, connectionName);
         uint64_t id = 0;
         int failures = 0;
+        const bool timing = qEnvironmentVariableIsSet("BLUR_TRACK_TIMING");
+        double grabMs = 0;
+        int grabs = 0;
         while (!m_stop) {
             const auto started = std::chrono::steady_clock::now();
             auto frame = std::make_shared<Frame>();
             if (grabScreen(bus, m_screenName, frame->image, frame->scale)) {
+                if (timing) {
+                    grabMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+                    if (++grabs == 30) {
+                        qInfo("timing: screen grab %.1f ms average over 30 frames", grabMs / grabs);
+                        grabs = 0;
+                        grabMs = 0;
+                    }
+                }
                 failures = 0;
                 frame->id = ++id;
                 {

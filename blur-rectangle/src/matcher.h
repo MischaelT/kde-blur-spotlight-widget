@@ -43,6 +43,9 @@ private:
     std::vector<cv::Mat> m_views;
 };
 
+// `frame` with `areas` painted flat, so that nothing is found there.
+cv::Mat without(const cv::Mat &frame, const std::vector<cv::Rect> &areas);
+
 struct Match {
     double score = -1.0;
     cv::Rect box;

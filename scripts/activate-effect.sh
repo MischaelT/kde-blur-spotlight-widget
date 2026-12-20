@@ -11,7 +11,7 @@ sudo install -D -m 644 "$repo_dir/tiny-blur-effect/metadata.json" /usr/share/kwi
 qdbus6 org.kde.KWin /Effects org.kde.kwin.Effects.unloadEffect stableblur
 qdbus6 org.kde.KWin /Effects org.kde.kwin.Effects.loadEffect stableblur
 revision="$(qdbus6 org.kde.KWin /org/local/StableBlur org.local.StableBlur.revision 2>/dev/null || true)"
-if [[ "$revision" != 'clear-zoom-popup-3' ]]; then
+if [[ "$revision" != 'freeform-1' ]]; then
     printf '%s\n' \
         'The updated effect is installed, but this session is not running the expected version.' \
         'KWin may retain the old plugin library after unloading the effect.' \

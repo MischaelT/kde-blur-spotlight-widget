@@ -65,24 +65,37 @@ int main(int argc, char *argv[])
             QMouseEvent event(type, QPointF(point), QPointF(window.mapToGlobal(point)), button, buttons, Qt::NoModifier);
             QCoreApplication::sendEvent(&window, &event);
         };
+        // Chooses `text` in the context menu opened by a right click at `point`; "Track/Object" is
+        // the item Object of the submenu Track.
         auto pick = [&](QPoint point, const QString &text) {
             bool found = false;
-            QTimer::singleShot(0, &window, [&found, text] {
-                auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
-                if (!menu) {
-                    return;
-                }
+            auto activate = [&found](QMenu *menu, const QString &itemText) {
                 for (QAction *action : menu->actions()) {
-                    if (action->text() == text) {
+                    if (action->text() == itemText) {
                         found = true;
                         menu->setActiveAction(action);
-                        QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
-                        QCoreApplication::sendEvent(menu, &enter);
-                        return;
+                        QKeyEvent key(QEvent::KeyPress, action->menu() ? Qt::Key_Right : Qt::Key_Return, Qt::NoModifier);
+                        QCoreApplication::sendEvent(menu, &key);
+                        return true;
                     }
                 }
-                menu->close();
+                return false;
+            };
+            const QStringList path = text.split(QLatin1Char('/'));
+            QTimer::singleShot(0, &window, [&activate, path] {
+                auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+                if (menu && !activate(menu, path.first())) {
+                    menu->close();
+                }
             });
+            if (path.size() > 1) {
+                QTimer::singleShot(100, &window, [&activate, path] {
+                    auto *submenu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+                    if (submenu && !activate(submenu, path.at(1))) {
+                        submenu->close();
+                    }
+                });
+            }
             mouse(QEvent::MouseButtonPress, point, Qt::RightButton, Qt::RightButton);
             return found;
         };
@@ -126,7 +139,7 @@ int main(int argc, char *argv[])
             fakes.push_back(new FakeTracker);
             return fakes.back();
         });
-        auto trackAt = [&](QPoint point) { pick(point, QStringLiteral("Track object")); };
+        auto trackAt = [&](QPoint point) { pick(point, QStringLiteral("Track/Object")); };
         auto follow = [&](FakeTracker *fake, QPointF center) {
             emit fake->targetUpdated(QRectF(center.x() - 50, center.y() - 50, 100, 100));
             QElapsedTimer settle;
@@ -162,6 +175,13 @@ int main(int argc, char *argv[])
             || !window.windowHandle()->mask().contains({700, 150})
             || window.windowHandle()->mask().contains(second)) {
             return 13;
+        }
+        // Two spotlights never track one object: whoever holds it keeps it, the other stays put.
+        emit fakes[0]->targetUpdated(QRectF(650, 100, 100, 100));
+        follow(fakes[1], {700, 150});
+        if (!window.windowHandle()->mask().contains({150, 150}) || !fakes[1]->isTaken(QRectF(650, 100, 100, 100))
+            || fakes[0]->isTaken(QRectF(650, 100, 100, 100))) {
+            return 25;
         }
         QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
         QCoreApplication::sendEvent(&window, &escape);
@@ -201,7 +221,49 @@ int main(int argc, char *argv[])
         if (!window.windowHandle()->mask().contains({900, 600})) {
             return 17;
         }
+        // Autotrack dwell: a spotlight held still for 2 s while dragged starts tracking before the release.
+        auto rest = [](int milliseconds) {
+            QElapsedTimer resting;
+            resting.start();
+            while (resting.elapsed() < milliseconds) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(5);
+            }
+        };
+        const size_t beforeHold = fakes.size();
+        mouse(QEvent::MouseButtonPress, {900, 600}, Qt::LeftButton, Qt::LeftButton);
+        mouse(QEvent::MouseMove, {860, 560}, Qt::NoButton, Qt::LeftButton);
+        rest(1200);
+        if (fakes.size() != beforeHold) {
+            return 25;
+        }
+        mouse(QEvent::MouseMove, {862, 561}, Qt::NoButton, Qt::LeftButton); // hand jitter keeps the countdown
+        rest(1200);
+        if (fakes.size() != beforeHold + 1) {
+            return 26;
+        }
+        mouse(QEvent::MouseButtonRelease, {862, 561}, Qt::LeftButton, Qt::NoButton);
+        if (fakes.size() != beforeHold + 1) {
+            return 27;
+        }
+        // The same while following the mouse: the spotlight is dropped and no longer follows.
+        mouse(QEvent::MouseButtonDblClick, {862, 561}, Qt::LeftButton, Qt::LeftButton);
+        mouse(QEvent::MouseMove, {700, 450}, Qt::NoButton, Qt::NoButton);
+        rest(2400);
+        mouse(QEvent::MouseMove, {100, 650}, Qt::NoButton, Qt::NoButton); // no spotlight is there
+        if (fakes.size() != beforeHold + 2 || window.windowHandle()->mask().contains({100, 650})) {
+            return 28;
+        }
         key(Qt::Key_A);
+        // Without autotrack a resting spotlight keeps following the mouse.
+        mouse(QEvent::MouseButtonDblClick, {700, 450}, Qt::LeftButton, Qt::LeftButton);
+        mouse(QEvent::MouseMove, {600, 400}, Qt::NoButton, Qt::NoButton);
+        rest(2400);
+        mouse(QEvent::MouseMove, {100, 650}, Qt::NoButton, Qt::NoButton);
+        if (fakes.size() != beforeHold + 2 || !window.windowHandle()->mask().contains({100, 650})) {
+            return 29;
+        }
+        mouse(QEvent::MouseButtonDblClick, {100, 650}, Qt::LeftButton, Qt::LeftButton);
         // Freeform: press F, draw a triangle, the spotlight takes its place and shape.
         QKeyEvent freeform(QEvent::KeyPress, Qt::Key_F, Qt::NoModifier);
         QCoreApplication::sendEvent(&window, &freeform);
@@ -216,6 +278,58 @@ int main(int argc, char *argv[])
         mouse(QEvent::MouseButtonRelease, corners[0], Qt::LeftButton, Qt::NoButton);
         if (!window.windowHandle()->mask().contains({590, 380})) {
             return 14;
+        }
+        // Track face: the spotlight moves onto the face and takes its size plus 10%; B again stops it.
+        std::vector<FakeTracker *> faceFakes;
+        window.setFaceTrackerFactory([&faceFakes] {
+            faceFakes.push_back(new FakeTracker);
+            return faceFakes.back();
+        });
+        key(Qt::Key_R);
+        key(Qt::Key_B);
+        if (faceFakes.size() != 1) {
+            return 18;
+        }
+        emit faceFakes[0]->targetUpdated(QRectF(400, 580, 100, 40)); // 110 x 44, at least 64 high
+        QElapsedTimer faceSettle;
+        faceSettle.start();
+        while (faceSettle.elapsed() < 1500) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(5);
+        }
+        if (!window.windowHandle()->mask().contains({450, 600}) || !window.windowHandle()->mask().contains({400, 600})
+            || window.windowHandle()->mask().contains({530, 600})) {
+            return 19;
+        }
+        key(Qt::Key_B);
+        if (!faceFakes[0]->stopped) {
+            return 20;
+        }
+        // Track eyes: a circle turns into a rectangle of the eye box plus 20%.
+        key(Qt::Key_C);
+        key(Qt::Key_E);
+        if (faceFakes.size() != 2) {
+            return 21;
+        }
+        for (int update = 0; update < 60; ++update) { // a tracker keeps reporting, about 30 times a second
+            emit faceFakes[1]->targetUpdated(QRectF(500, 550, 300, 100)); // centre (650, 600), 360 x 120 with the margin
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(33);
+        }
+        // The mask reaches 10 px further than the spotlight; (835, 665) is inside a rectangle's corner only.
+        if (!window.windowHandle()->mask().contains({835, 665}) || window.windowHandle()->mask().contains({845, 600})
+            || window.windowHandle()->mask().contains({650, 675})) {
+            return 22;
+        }
+        // Invert changes what is blurred, not what is tracked.
+        key(Qt::Key_I);
+        key(Qt::Key_I);
+        if (faceFakes[1]->stopped) {
+            return 24;
+        }
+        key(Qt::Key_E);
+        if (!faceFakes[1]->stopped) {
+            return 23;
         }
         QTimer::singleShot(0, &app, &QCoreApplication::quit);
         return app.exec();

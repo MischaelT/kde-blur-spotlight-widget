@@ -1,6 +1,7 @@
 #include "blurwindow.h"
 
 #include "blurwindow_constants.h"
+#include "facetracker.h"
 #include "objecttracker.h"
 
 #include <KWindowEffects>
@@ -13,6 +14,7 @@
 #include <QDBusConnection>
 #include <QDBusInterface>
 #include <QGuiApplication>
+#include <QInputDialog>
 #include <QKeyEvent>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -87,6 +89,8 @@ BlurWindow::BlurWindow(QWidget *parent)
     , m_settings(QStringLiteral("local"), QStringLiteral("blur-rectangle"))
     , m_tintColor(255, 255, 255)
     , m_trackerFactory([] { return new ObjectTracker; })
+    , m_faceModelPath(FaceTracker::findModel())
+    , m_faceTrackerFactory([this] { return new FaceTracker(m_faceModelPath); })
 {
     setWindowTitle(QStringLiteral("Blur Spotlight"));
     setMinimumSize(kMinimumWidth, kMinimumHeight);
@@ -109,10 +113,17 @@ BlurWindow::BlurWindow(QWidget *parent)
         m_followMoving = false;
         updateInputShape();
     });
+    m_dwellTimer = new QTimer(this);
+    m_dwellTimer->setSingleShot(true);
+    m_dwellTimer->setInterval(kAutoTrackDwellMs);
+    connect(m_dwellTimer, &QTimer::timeout, this, &BlurWindow::trackRestingSpotlight);
     m_trackTimer = new QTimer(this);
     m_trackTimer->setInterval(kTrackFrameMs);
     m_trackTimer->setTimerType(Qt::PreciseTimer);
     connect(m_trackTimer, &QTimer::timeout, this, &BlurWindow::stepTracking);
+    m_wordTimer = new QTimer(this);
+    connect(m_wordTimer, &QTimer::timeout, this, &BlurWindow::showNextWord);
+    restartWordTimer();
 }
 
 BlurWindow::~BlurWindow()
@@ -124,6 +135,11 @@ BlurWindow::~BlurWindow()
 void BlurWindow::setTrackerFactory(std::function<Tracker *()> factory)
 {
     m_trackerFactory = std::move(factory);
+}
+
+void BlurWindow::setFaceTrackerFactory(std::function<Tracker *()> factory)
+{
+    m_faceTrackerFactory = std::move(factory);
 }
 
 void BlurWindow::showDefaultMode()
@@ -206,11 +222,7 @@ void BlurWindow::keyPressEvent(QKeyEvent *event)
             deleteSpotlight();
             return;
         case Qt::Key_T:
-            if (m_tracker) {
-                stopTracking();
-            } else {
-                startTracking();
-            }
+            toggleObjectTracking();
             return;
         case Qt::Key_A:
             m_autoTrack = !m_autoTrack;
@@ -218,6 +230,12 @@ void BlurWindow::keyPressEvent(QKeyEvent *event)
             return;
         case Qt::Key_W:
             setAutoSize(!m_autoSize);
+            return;
+        case Qt::Key_B:
+            toggleFaceTracking(TrackKind::Face);
+            return;
+        case Qt::Key_E:
+            toggleFaceTracking(TrackKind::Eyes);
             return;
         case Qt::Key_C:
             setApertureShape(ApertureShape::Circle);
@@ -230,6 +248,12 @@ void BlurWindow::keyPressEvent(QKeyEvent *event)
             return;
         case Qt::Key_Z:
             cycleZoom();
+            return;
+        case Qt::Key_Space:
+            showNextWord();
+            return;
+        case Qt::Key_L:
+            editWords();
             return;
         default:
             break;
@@ -308,6 +332,7 @@ void BlurWindow::mouseDoubleClickEvent(QMouseEvent *event)
         if (event->button() == Qt::LeftButton && isInsideAperture(event->position())) {
             stopTracking();
             m_followingMouse = true;
+            m_dwellTimer->stop();
             m_spotlightDragOffset = event->position().toPoint() - m_spotlightCenter;
             updateInputShape();
             event->accept();
@@ -345,6 +370,7 @@ void BlurWindow::mouseMoveEvent(QMouseEvent *event)
             m_followMoveTimer->start();
             m_spotlightCenter = event->position().toPoint() - m_spotlightDragOffset;
             clampSpotlightCenter();
+            restartDwellIfMoved();
             applyBlur();
             updateInputShape();
             update();
@@ -395,6 +421,7 @@ void BlurWindow::mouseMoveEvent(QMouseEvent *event)
             m_spotlightDragged = true;
             m_spotlightCenter = event->position().toPoint() - m_spotlightDragOffset;
             clampSpotlightCenter();
+            restartDwellIfMoved();
             applyBlur();
             updateInputShape();
             update();
@@ -465,6 +492,7 @@ void BlurWindow::mousePressEvent(QMouseEvent *event)
         if (isInsideAperture(event->position())) {
             stopTracking();
             m_draggingSpotlight = true;
+            m_dwellTimer->stop();
             m_spotlightDragOffset = event->position().toPoint() - m_spotlightCenter;
             setInteractiveState(true);
             event->accept();
@@ -641,6 +669,7 @@ void BlurWindow::paintEvent(QPaintEvent *)
             painter.setPen(dots);
             painter.drawLine(m_stroke.last(), m_stroke.first());
         }
+        drawWords(&painter);
         return;
     }
 
@@ -700,7 +729,7 @@ void BlurWindow::applyBlur()
 
     if (isSpotlightMode()) {
         const QRegion apertures = allAperturesRegion();
-        const QRegion blurRegion = m_spotlightInverted ? apertures : QRegion(rect()) - apertures;
+        const QRegion blurRegion = (m_spotlightInverted ? apertures : QRegion(rect()) - apertures);
         KWindowEffects::enableBlurBehind(window, true, blurRegion);
         m_blurAvailable = KWindowEffects::isEffectAvailable(KWindowEffects::BlurBehind);
         update();
@@ -723,6 +752,7 @@ void BlurWindow::loadSettings()
     m_clickThrough = m_settings.value(QStringLiteral("clickThrough"), false).toBool();
     m_autoTrack = m_settings.value(QStringLiteral("autoTrack"), false).toBool();
     m_autoSize = m_settings.value(QStringLiteral("autoSize"), false).toBool();
+    m_anchorPull = qBound(0.0, m_settings.value(QStringLiteral("anchorPull"), 1.0).toDouble(), 1.0);
     m_spotlightRadius = qBound(kMinimumSpotlightRadius,
                                m_settings.value(QStringLiteral("spotlightRadius"), 140).toInt(),
                                kMaximumSpotlightRadius);
@@ -739,6 +769,8 @@ void BlurWindow::loadSettings()
         m_apertureShape = ApertureShape::Freeform;
     }
     m_spotlightInverted = m_settings.value(QStringLiteral("spotlightInverted"), false).toBool();
+    m_wordCycler.setWords(m_settings.value(QStringLiteral("words")).toStringList());
+    m_wordIntervalSeconds = qMax(0, m_settings.value(QStringLiteral("wordIntervalSeconds"), 5).toInt());
 }
 
 void BlurWindow::saveSettings()
@@ -752,6 +784,7 @@ void BlurWindow::saveSettings()
     m_settings.setValue(QStringLiteral("clickThrough"), m_clickThrough);
     m_settings.setValue(QStringLiteral("autoTrack"), m_autoTrack);
     m_settings.setValue(QStringLiteral("autoSize"), m_autoSize);
+    m_settings.setValue(QStringLiteral("anchorPull"), m_anchorPull);
     m_settings.setValue(QStringLiteral("spotlightRadius"), m_spotlightRadius);
     m_settings.setValue(QStringLiteral("spotlightRectSize"), m_spotlightRectSize);
     m_settings.setValue(QStringLiteral("spotlightCenter"), m_spotlightCenter);
@@ -764,6 +797,82 @@ void BlurWindow::saveSettings()
     }
     m_settings.setValue(QStringLiteral("freeformOutline"), outline);
     m_settings.setValue(QStringLiteral("spotlightInverted"), m_spotlightInverted);
+    m_settings.setValue(QStringLiteral("words"), m_wordCycler.words());
+    m_settings.setValue(QStringLiteral("wordIntervalSeconds"), m_wordIntervalSeconds);
+}
+
+void BlurWindow::showNextWord()
+{
+    m_wordCycler.advance();
+    restartWordTimer(); // after Space, the new word gets a full interval
+    update();
+}
+
+void BlurWindow::restartWordTimer()
+{
+    if (m_wordIntervalSeconds > 0 && !m_wordCycler.words().isEmpty()) {
+        m_wordTimer->start(m_wordIntervalSeconds * 1000);
+    } else {
+        m_wordTimer->stop();
+    }
+}
+
+void BlurWindow::setWordInterval(int seconds)
+{
+    m_wordIntervalSeconds = seconds;
+    restartWordTimer();
+    saveSettings();
+}
+
+void BlurWindow::editWords()
+{
+    bool accepted = false;
+    const QString text = QInputDialog::getMultiLineText(this, QStringLiteral("Words"),
+        QStringLiteral("One word or phrase per line:"), m_wordCycler.words().join(QLatin1Char('\n')), &accepted);
+    if (!accepted) {
+        return;
+    }
+    m_wordCycler.setWords(text.split(QLatin1Char('\n')));
+    restartWordTimer();
+    saveSettings();
+    update();
+}
+
+void BlurWindow::drawWords(QPainter *painter)
+{
+    if (m_wordCycler.words().isEmpty()) {
+        return;
+    }
+    QFont font = painter->font();
+    auto drawPill = [painter](const QRectF &pill, const QString &text) {
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor(0, 0, 0, 190));
+        painter->drawRoundedRect(pill, kVisualRadius, kVisualRadius);
+        painter->setPen(Qt::white);
+        painter->drawText(pill, Qt::AlignCenter, text);
+    };
+
+    font.setPointSize(16);
+    painter->setFont(font);
+    const QFontMetricsF wordMetrics(font);
+    const QString word = wordMetrics.elidedText(m_wordCycler.current(), Qt::ElideRight, width() - 40);
+    const QSizeF wordSize(wordMetrics.horizontalAdvance(word) + 28, wordMetrics.height() + 12);
+    const QRectF spotlight = spotlightBounds({m_spotlightCenter, m_spotlightRadius, m_spotlightRectSize});
+    qreal top = spotlight.bottom() + kWordFieldGap;
+    if (top + wordSize.height() > height()) {
+        top = spotlight.top() - kWordFieldGap - wordSize.height();
+    }
+    const qreal left = qBound(0.0, spotlight.center().x() - wordSize.width() / 2,
+                              qMax(0.0, width() - wordSize.width()));
+    drawPill(QRectF(QPointF(left, top), wordSize), word);
+
+    font.setPointSize(11);
+    painter->setFont(font);
+    const QFontMetricsF hintMetrics(font);
+    const QString hint = QStringLiteral("Space: next word");
+    const QSizeF hintSize(hintMetrics.horizontalAdvance(hint) + 20, hintMetrics.height() + 8);
+    drawPill(QRectF(QPointF(width() - hintSize.width() - kWordHintMargin,
+                            height() - hintSize.height() - kWordHintMargin), hintSize), hint);
 }
 
 void BlurWindow::setBlurLevel(int level)

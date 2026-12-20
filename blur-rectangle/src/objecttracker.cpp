@@ -1,10 +1,12 @@
 #include "objecttracker.h"
 
 #include "framesource.h"
+#include "jitterfilter.h"
 #include "matcher.h"
 
 #include <opencv2/tracking.hpp>
 
+#include <QDebug>
 #include <QMetaObject>
 
 #include <chrono>
@@ -64,13 +66,24 @@ void ObjectTracker::run(QRect initialBox, QString screenName)
     cv::Mat previous;
     matcher::TargetMemory memory; // the chosen object, never replaced by a look-alike
     cv::Rect placed;              // where the user put the spotlight
-    cv::Rect lastBox;             // where the spotlight was last
+    cv::Rect lastBox;             // where the tracker saw the object last, shake included
+    JitterFilter jitter;          // takes a rhythmic shake out of what the spotlight shows
 
-    auto emitBox = [this, &scale, &lastBox](const cv::Rect &box) {
+    auto toScreen = [&scale](const cv::Rect2d &box) {
+        return QRectF(box.x / scale, box.y / scale, box.width / scale, box.height / scale);
+    };
+
+    auto emitBox = [this, &toScreen, &lastBox, &jitter](const cv::Rect &box) {
         lastBox = box;
-        const QRectF screenBox(box.x / scale, box.y / scale, box.width / scale, box.height / scale);
+        jitter.setAnchorPull(m_anchorPull);
+        const QRectF screenBox = toScreen(jitter.apply(box));
         QMetaObject::invokeMethod(this, [this, screenBox] { emit targetUpdated(screenBox); }, Qt::QueuedConnection);
     };
+
+    const bool timing = qEnvironmentVariableIsSet("BLUR_TRACK_TIMING");
+    double updateMs = 0;
+    int updates = 0;
+    auto windowStart = std::chrono::steady_clock::now();
 
     while (!m_stop) {
         const std::shared_ptr<const Frame> shot = source->next(lastId, std::chrono::milliseconds(50));
@@ -87,10 +100,17 @@ void ObjectTracker::run(QRect initialBox, QString screenName)
 
         // The chosen object, preferably near where the spotlight was put or is now.
         auto locate = [&](const cv::Rect &current) {
+            // Never the object another spotlight tracks.
+            std::vector<cv::Rect> takenAreas;
+            for (const QRectF &box : taken()) {
+                takenAreas.emplace_back(qRound(box.x() * scale), qRound(box.y() * scale),
+                                        qRound(box.width() * scale), qRound(box.height() * scale));
+            }
+            const cv::Mat searched = matcher::without(frame, takenAreas);
             matcher::Match nearPlaced, nearCurrent, anywhere;
-            nearPlaced.score = memory.best(frame, nearPlaced.box, m_autoSize, matcher::nearArea(placed, frame.size()));
-            nearCurrent.score = memory.best(frame, nearCurrent.box, m_autoSize, matcher::nearArea(current, frame.size()));
-            anywhere.score = memory.best(frame, anywhere.box, m_autoSize);
+            nearPlaced.score = memory.best(searched, nearPlaced.box, m_autoSize, matcher::nearArea(placed, frame.size()));
+            nearCurrent.score = memory.best(searched, nearCurrent.box, m_autoSize, matcher::nearArea(current, frame.size()));
+            anywhere.score = memory.best(searched, anywhere.box, m_autoSize);
             return matcher::preferNear(nearPlaced.score >= nearCurrent.score ? nearPlaced : nearCurrent, anywhere);
         };
 
@@ -99,6 +119,7 @@ void ObjectTracker::run(QRect initialBox, QString screenName)
             tracker->init(frame, box);
             missed = 0;
             searching = false;
+            jitter.reset(); // a jump to the object found elsewhere, not a shake
             emitBox(box);
         };
 
@@ -106,7 +127,7 @@ void ObjectTracker::run(QRect initialBox, QString screenName)
             const cv::Rect box = cv::Rect(qRound(initialBox.x() * scale), qRound(initialBox.y() * scale),
                                           qRound(initialBox.width() * scale), qRound(initialBox.height() * scale))
                 & cv::Rect(0, 0, frame.cols, frame.rows);
-            if (box.width < 8 || box.height < 8) {
+            if (box.width < 8 || box.height < 8 || isTaken(initialBox)) {
                 failed = true;
                 break;
             }
@@ -115,6 +136,7 @@ void ObjectTracker::run(QRect initialBox, QString screenName)
             memory.setChosen(frame(box));
             placed = box;
             lastBox = box;
+            jitter.setAnchor(cv::Point2d(box.x + box.width / 2.0, box.y + box.height / 2.0));
         } else if (searching) {
             // Target lost: prefer the chosen object itself, else the closest look-alike, which is
             // followed until the chosen object shows up again. Only a near-perfect match may be far
@@ -140,7 +162,20 @@ void ObjectTracker::run(QRect initialBox, QString screenName)
             }
         } else {
             cv::Rect box;
-            if (tracker->update(frame, box)) {
+            const auto updateStart = std::chrono::steady_clock::now();
+            const bool tracked = tracker->update(frame, box);
+            if (timing) {
+                const auto now = std::chrono::steady_clock::now();
+                updateMs += std::chrono::duration<double, std::milli>(now - updateStart).count();
+                if (++updates == 30) {
+                    const double seconds = std::chrono::duration<double>(now - windowStart).count();
+                    qInfo("timing: CSRT update %.1f ms average, %.1f boxes/s over 30 updates", updateMs / updates, updates / seconds);
+                    updates = 0;
+                    updateMs = 0;
+                    windowStart = now;
+                }
+            }
+            if (tracked && !isTaken(toScreen(box))) {
                 missed = 0;
                 lostFrames = 0;
                 emitBox(box);

@@ -80,12 +80,20 @@ void BlurWindow::showContextMenu(const QPoint &globalPosition)
     QAction *newAction = nullptr;
     QAction *autoTrackAction = nullptr;
     QAction *autoSizeAction = nullptr;
+    QAction *trackFaceAction = nullptr;
+    QAction *trackEyesAction = nullptr;
     QAction *invertAction = nullptr;
     QAction *circleAction = nullptr;
     QAction *rectangleAction = nullptr;
     QAction *freeformAction = nullptr;
+    QAction *editWordsAction = nullptr;
+    QAction *nextWordAction = nullptr;
     QActionGroup zoomActions(&menu);
     zoomActions.setExclusive(true);
+    QActionGroup anchorPullActions(&menu);
+    anchorPullActions.setExclusive(true);
+    QActionGroup wordIntervalActions(&menu);
+    wordIntervalActions.setExclusive(true);
     const QPoint local = mapFromGlobal(globalPosition);
     if (isSpotlightMode() && (isInsideAperture(local) || isOnSpotlightBorder(local))) {
         deleteAction = menu.addAction(QIcon::fromTheme(QStringLiteral("edit-delete")), QStringLiteral("Delete spotlight"));
@@ -111,9 +119,27 @@ void BlurWindow::showContextMenu(const QPoint &globalPosition)
             zoomMenu->menuAction()->setToolTip(QStringLiteral("Install and reload the updated Stable Blur effect to enable zoom"));
             menu.setToolTipsVisible(true);
         }
-        trackAction = menu.addAction(QIcon::fromTheme(QStringLiteral("edit-find")),
-                                     m_tracker ? QStringLiteral("Stop tracking") : QStringLiteral("Track object"));
+        QMenu *trackMenu = menu.addMenu(QIcon::fromTheme(QStringLiteral("edit-find")), QStringLiteral("Track"));
+        trackAction = trackMenu->addAction(QStringLiteral("Object"));
         trackAction->setShortcut(Qt::Key_T);
+        trackFaceAction = trackMenu->addAction(QStringLiteral("Face"));
+        trackFaceAction->setShortcut(Qt::Key_B);
+        trackEyesAction = trackMenu->addAction(QStringLiteral("Eyes"));
+        trackEyesAction->setShortcut(Qt::Key_E);
+        const TrackKind trackedKind = trackKindOf(m_tracker);
+        for (QAction *action : {trackAction, trackFaceAction, trackEyesAction}) {
+            action->setCheckable(true);
+        }
+        trackAction->setChecked(m_tracker && trackedKind == TrackKind::Object);
+        trackFaceAction->setChecked(trackedKind == TrackKind::Face);
+        trackEyesAction->setChecked(trackedKind == TrackKind::Eyes);
+        for (QAction *action : {trackFaceAction, trackEyesAction}) {
+            action->setEnabled(!m_faceModelPath.isEmpty());
+            if (m_faceModelPath.isEmpty()) {
+                action->setToolTip(QStringLiteral("The face model is missing; reinstall Blur Spotlight"));
+                trackMenu->setToolTipsVisible(true);
+            }
+        }
         menu.addSeparator();
     }
     if (isSpotlightMode()) {
@@ -132,6 +158,14 @@ void BlurWindow::showContextMenu(const QPoint &globalPosition)
         autoSizeAction->setShortcut(Qt::Key_W);
         autoSizeAction->setCheckable(true);
         autoSizeAction->setChecked(m_autoSize);
+        QMenu *anchorPullMenu = menu.addMenu(QStringLiteral("Shake pull to start point"));
+        for (size_t level = 0; level < std::size(kAnchorPullLevels); ++level) {
+            QAction *action = anchorPullMenu->addAction(QString::fromLatin1(kAnchorPullNames[level]));
+            action->setCheckable(true);
+            action->setData(kAnchorPullLevels[level]);
+            action->setChecked(qFuzzyCompare(1.0 + m_anchorPull, 1.0 + kAnchorPullLevels[level]));
+            anchorPullActions.addAction(action);
+        }
         QMenu *shapeMenu = menu.addMenu(QStringLiteral("Shape"));
         circleAction = shapeMenu->addAction(QStringLiteral("Circle"));
         circleAction->setShortcut(Qt::Key_C);
@@ -145,6 +179,21 @@ void BlurWindow::showContextMenu(const QPoint &globalPosition)
         freeformAction->setShortcut(Qt::Key_F);
         freeformAction->setCheckable(true);
         freeformAction->setChecked(m_apertureShape == ApertureShape::Freeform);
+        menu.addSeparator();
+        editWordsAction = menu.addAction(QStringLiteral("Edit words\u2026"));
+        editWordsAction->setShortcut(Qt::Key_L);
+        nextWordAction = menu.addAction(QStringLiteral("Next word"));
+        nextWordAction->setShortcut(Qt::Key_Space);
+        nextWordAction->setEnabled(!m_wordCycler.words().isEmpty());
+        QMenu *wordIntervalMenu = menu.addMenu(QStringLiteral("Change word every"));
+        for (int seconds : kWordIntervalsSeconds) {
+            QAction *action = wordIntervalMenu->addAction(seconds == 0 ? QStringLiteral("Off")
+                                                                     : QStringLiteral("%1 s").arg(seconds));
+            action->setCheckable(true);
+            action->setData(seconds);
+            action->setChecked(m_wordIntervalSeconds == seconds);
+            wordIntervalActions.addAction(action);
+        }
         menu.addSeparator();
     }
     QAction *hideAction = menu.addAction(QStringLiteral("Hide"));
@@ -174,6 +223,10 @@ void BlurWindow::showContextMenu(const QPoint &globalPosition)
         saveSettings();
     } else if (chosen == autoSizeAction) {
         setAutoSize(autoSizeAction->isChecked());
+    } else if (chosen == trackFaceAction) {
+        toggleFaceTracking(TrackKind::Face);
+    } else if (chosen == trackEyesAction) {
+        toggleFaceTracking(TrackKind::Eyes);
     } else if (chosen == invertAction) {
         setSpotlightInverted(!m_spotlightInverted);
     } else if (chosen == circleAction) {
@@ -183,14 +236,18 @@ void BlurWindow::showContextMenu(const QPoint &globalPosition)
     } else if (chosen == freeformAction) {
         startDrawingOutline();
     } else if (chosen == trackAction) {
-        if (m_tracker) {
-            stopTracking();
-        } else {
-            startTracking();
-        }
+        toggleObjectTracking();
     } else if (zoomActions.actions().contains(chosen)) {
         m_spotlightZoom = chosen->data().toDouble();
         QTimer::singleShot(0, this, &BlurWindow::applyBlur);
+    } else if (anchorPullActions.actions().contains(chosen)) {
+        setAnchorPull(chosen->data().toDouble());
+    } else if (chosen == editWordsAction) {
+        editWords();
+    } else if (chosen == nextWordAction) {
+        showNextWord();
+    } else if (wordIntervalActions.actions().contains(chosen)) {
+        setWordInterval(chosen->data().toInt());
     } else if (chosen == hideAction) {
         hide();
     } else if (chosen == spotlightModeAction) {

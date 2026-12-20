@@ -155,6 +155,18 @@ double TargetMemory::scoreAt(const cv::Mat &frame, const cv::Rect &box) const
     return best;
 }
 
+cv::Mat without(const cv::Mat &frame, const std::vector<cv::Rect> &areas)
+{
+    if (areas.empty()) {
+        return frame;
+    }
+    cv::Mat painted = frame.clone();
+    for (const cv::Rect &area : areas) {
+        painted(area & cv::Rect(cv::Point(), frame.size())).setTo(cv::Scalar::all(0));
+    }
+    return painted;
+}
+
 cv::Rect nearArea(const cv::Rect &box, const cv::Size &frameSize)
 {
     const int dx = static_cast<int>(box.width * kNearReach);

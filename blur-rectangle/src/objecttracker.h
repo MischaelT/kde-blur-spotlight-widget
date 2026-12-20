@@ -18,6 +18,7 @@ public:
     void start(const QRect &initialBox, const QString &screenName) override;
     void stop() override;
     void setAutoSize(bool enabled) override { m_autoSize = enabled; }
+    void setAnchorPull(double anchorPull) override { m_anchorPull = anchorPull; }
 
 private:
     void run(QRect initialBox, QString screenName);
@@ -25,4 +26,5 @@ private:
     std::thread m_thread;
     std::atomic<bool> m_stop{false};
     std::atomic<bool> m_autoSize{false};
+    std::atomic<double> m_anchorPull{1.0};
 };
